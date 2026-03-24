@@ -1,0 +1,110 @@
+---
+# ─────────────────────────────────────────────────────────────
+# unseal.yml — Manually unseal Vault cluster nodes
+#
+# Transit mode: Restarts vault service (triggers auto-unseal via Transit)
+# Shamir mode:  Reads unseal keys from vault_cluster_keys.txt and
+#               runs 'vault operator unseal' on each node
+#
+# Usage:
+#   All nodes:   ansible-playbook -i inventory.ini unseal.yml
+#   One node:    ansible-playbook -i inventory.ini unseal.yml --limit vault-01
+# ─────────────────────────────────────────────────────────────
+- name: Unseal Vault Cluster Nodes
+  hosts: vault_cluster
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Check current seal status
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ vault_port | default(8200) }}/v1/sys/seal-status"
+        method: GET
+        return_content: true
+        status_code: 200
+      register: seal_status_before
+      ignore_errors: true
+
+    - name: Show current seal status
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} → Sealed: {{ seal_status_before.json.sealed | default('unknown') }} | Mode: {{ vault_seal_type | default('transit') }}"
+
+    # ── TRANSIT MODE ───────────────────────────────────────────
+    - name: "[TRANSIT] Restart Vault to trigger auto-unseal"
+      ansible.builtin.systemd:
+        name: vault
+        state: restarted
+      when:
+        - vault_seal_type | default('transit') == 'transit'
+        - seal_status_before.json.sealed | default(false) | bool
+
+    - name: "[TRANSIT] Wait for Vault to auto-unseal"
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ vault_port | default(8200) }}/v1/sys/seal-status"
+        method: GET
+        return_content: true
+        status_code: 200
+      register: transit_unseal_check
+      retries: 10
+      delay: 5
+      until: not (transit_unseal_check.json.sealed | bool)
+      when:
+        - vault_seal_type | default('transit') == 'transit'
+        - seal_status_before.json.sealed | default(false) | bool
+
+    # ── SHAMIR MODE ────────────────────────────────────────────
+    - name: "[SHAMIR] Read unseal keys from local key file"
+      ansible.builtin.slurp:
+        src: "{{ playbook_dir }}/vault_cluster_keys.txt"
+      register: shamir_key_file
+      delegate_to: localhost
+      become: false
+      when:
+        - vault_seal_type | default('transit') == 'shamir'
+        - seal_status_before.json.sealed | default(false) | bool
+
+    - name: "[SHAMIR] Extract unseal keys from file"
+      ansible.builtin.set_fact:
+        shamir_unseal_keys: >-
+          {{ shamir_key_file['content'] | b64decode
+             | regex_findall('Unseal Key \d+: (.*)') }}
+      when:
+        - vault_seal_type | default('transit') == 'shamir'
+        - seal_status_before.json.sealed | default(false) | bool
+      no_log: true
+
+    - name: "[SHAMIR] Apply unseal keys (threshold: {{ vault_shamir_key_threshold | default(3) }})"
+      ansible.builtin.command: >
+        vault operator unseal {{ shamir_unseal_keys[item | int] }}
+      environment:
+        VAULT_ADDR: "http://127.0.0.1:{{ vault_port | default(8200) }}"
+      loop: "{{ range(vault_shamir_key_threshold | default(3)) | list }}"
+      when:
+        - vault_seal_type | default('transit') == 'shamir'
+        - seal_status_before.json.sealed | default(false) | bool
+        - shamir_unseal_keys is defined
+        - shamir_unseal_keys | length >= (vault_shamir_key_threshold | default(3))
+      no_log: true
+
+    # ── FINAL REPORT ───────────────────────────────────────────
+    - name: Check final seal status
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ vault_port | default(8200) }}/v1/sys/seal-status"
+        method: GET
+        return_content: true
+        status_code: 200
+      register: seal_status_after
+
+    - name: Final status report
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} [{{ vault_seal_type | default('transit') | upper }}]:
+          {% if not (seal_status_after.json.sealed | bool) %}
+          ✅ UNSEALED — Ready
+          {% else %}
+          ❌ STILL SEALED
+          {% if vault_seal_type | default('transit') == 'transit' %}
+          → Check if Transit server (vault-transit) is running!
+          {% else %}
+          → Check vault_cluster_keys.txt has valid Unseal Keys
+          {% endif %}
+          {% endif %}

@@ -1,0 +1,39 @@
+---
+- name: Reset Transit Vault Node
+  hosts: transit
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Stop Vault service
+      ansible.builtin.systemd:
+        name: vault
+        state: stopped
+      ignore_errors: true
+
+    - name: Wipe Vault data directory
+      ansible.builtin.file:
+        path: /var/lib/vault
+        state: absent
+
+    - name: Recreate clean data directory
+      ansible.builtin.file:
+        path: /var/lib/vault
+        state: directory
+        owner: vault
+        group: vault
+        mode: '0750'
+
+    - name: Remove any leftover key files on controller
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      delegate_to: localhost
+      become: false
+      loop:
+        - "{{ playbook_dir }}/transit_vault_keys.txt"
+        - "{{ playbook_dir }}/transit_autounseal_token.txt"
+      ignore_errors: true
+
+    - name: Confirm reset complete
+      ansible.builtin.debug:
+        msg: "Transit vault data wiped. Run 'ansible-playbook -i inventory.ini test.yml' now."

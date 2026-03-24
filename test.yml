@@ -1,0 +1,41 @@
+---
+- name: Setup Transit Vault
+  hosts: transit
+  gather_facts: true
+  become: true
+  roles:
+    - vault
+  post_tasks:
+    - name: Run Transit Engine Setup
+      ansible.builtin.include_role:
+        name: vault
+        tasks_from: transit_setup.yml
+      when: vault_seal_type | default('transit') == 'transit'
+
+    - name: "[SHAMIR MODE] Transit setup skipped"
+      ansible.builtin.debug:
+        msg: "Shamir seal mode selected. Transit setup skipped."
+      when: vault_seal_type | default('transit') == 'shamir'
+
+- name: Setup Main Vault Cluster Nodes
+  hosts: vault_cluster
+  gather_facts: true
+  become: true
+  vars:
+   
+    vault_transit_token_dynamic: >-
+      {{ (vault_seal_type | default('transit') == 'transit')
+         | ternary(hostvars[groups['transit'][0]]['dynamic_transit_token'] | default(''), '') }}
+  roles:
+    - vault
+
+- name: Initialize Vault Cluster
+  hosts: "{{ groups['vault_cluster'][0] }}"
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Initialize and form Raft cluster
+      ansible.builtin.include_role:
+        name: vault
+        tasks_from: cluster_init.yml
+

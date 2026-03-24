@@ -1,0 +1,24 @@
+---
+# Basic Info
+vault_version: "1.15.4"
+vault_user: "vault"
+vault_group: "vault"
+vault_bin_path: "/usr/local/bin"
+vault_config_path: "/etc/vault"
+vault_data_path: "/var/lib/vault"
+# Network
+vault_port: 8200
+vault_cluster_port: 8201
+vault_node_ip: "{{ ansible_facts['default_ipv4']['address'] }}"
+vault_api_addr: "http://{{ vault_node_ip }}:{{ vault_port }}"
+is_transit_server: false
+# Cluster Settings
+vault_main_nodes: "{{ groups['vault_cluster'] | default([]) }}"
+vault_seal_type: "transit"
+vault_shamir_key_shares: 5       # Total number of unseal keys generated
+vault_shamir_key_threshold: 3    # How many keys needed to unseal
+vault_transit_address: "http://{{ hostvars[groups['transit'][0]].get('vault_node_ip', hostvars[groups['transit'][0]].get('ansible_facts', {}).get('default_ipv4', {}).get('address', hostvars[groups['transit'][0]].get('ansible_host', '127.0.0.1'))) }}:{{ vault_port }}"
+vault_transit_key_name: "vault-unseal-key"
+vault_transit_token: "changeme-will-be-overridden"
+vault_transit_token_dynamic: ""
+vault_wipe_data: false

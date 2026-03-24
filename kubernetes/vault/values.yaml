@@ -1,0 +1,35 @@
+server:
+  affinity: ""
+  ha:
+    enabled: true
+    replicas: 3
+    raft:
+      enabled: true
+      setNodeId: true
+      
+  extraEnvironmentVars:
+    VAULT_TOKEN: "REPLACE_WITH_TOKEN_FROM_TRANSIT_SETUP"
+
+  extraSecretEnvironmentVars: []
+  standalone:
+    enabled: false
+
+  config: |
+    ui = true
+    listener "tcp" {
+      tls_disable = 1
+      address = "[::]:8200"
+      cluster_address = "[::]:8201"
+    }
+    
+    storage "raft" {
+      path = "/vault/data"
+    }
+
+    seal "transit" {
+      address = "http://vault-transit-active.default.svc.cluster.local:8200"
+      disable_renewal = "false"
+      key_name = "vault-unseal-key"
+      mount_path = "transit/"
+      tls_disable = "true"
+    }

@@ -1,0 +1,47 @@
+ui = true
+disable_mlock = true
+
+# Storage Configuration
+{% if is_transit_server | default(false) | bool %}
+storage "file" {
+  path = "{{ vault_data_path }}"
+}
+
+{% else %}
+storage "raft" {
+  path    = "{{ vault_data_path }}"
+  node_id = "{{ inventory_hostname }}"
+
+{% for host in vault_main_nodes %}
+{% if host != inventory_hostname %}
+  retry_join {
+    leader_api_addr = "http://{{ hostvars[host].get('vault_node_ip', hostvars[host].get('ansible_facts', {}).get('default_ipv4', {}).get('address', hostvars[host].get('ansible_host', '127.0.0.1'))) }}:{{ vault_port }}"
+  }
+{% endif %}
+{% endfor %}
+}
+
+# ── Seal Configuration ─────────────────────────────────────────
+# vault_seal_type = 'transit' → Auto-unseal via Transit server
+# vault_seal_type = 'shamir'  → No seal block = Shamir (manual unseal keys)
+{% if vault_seal_type | default('transit') == 'transit' %}
+seal "transit" {
+  address         = "{{ vault_transit_address }}"
+  disable_renewal = "false"
+  key_name        = "{{ vault_transit_key_name }}"
+  mount_path      = "transit/"
+  tls_disable     = "true"
+  token           = "{{ vault_transit_token_dynamic | default(vault_transit_token) }}"
+}
+{% endif %}
+{% endif %}
+
+# HTTP Listener
+listener "tcp" {
+  address         = "0.0.0.0:{{ vault_port }}"
+  cluster_address = "0.0.0.0:{{ vault_cluster_port }}"
+  tls_disable     = "true"
+}
+
+api_addr     = "http://{{ vault_node_ip | default(ansible_facts['default_ipv4']['address']) }}:{{ vault_port }}"
+cluster_addr = "http://{{ vault_node_ip | default(ansible_facts['default_ipv4']['address']) }}:{{ vault_cluster_port }}"

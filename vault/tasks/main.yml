@@ -1,0 +1,16 @@
+---
+- name: Wipe Vault Data (if requested)
+  ansible.builtin.include_tasks: wipe_data.yml
+
+- name: Setup Prerequisites
+  ansible.builtin.include_tasks: install.yml
+
+- name: Setup Configuration and Service
+  ansible.builtin.include_tasks: configure.yml
+
+- name: Start and Enable Vault Service
+  ansible.builtin.systemd:
+    name: vault
+    state: started
+    enabled: true
+    daemon_reload: true

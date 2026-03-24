@@ -1,0 +1,43 @@
+---
+# ─────────────────────────────────────────────────────────────
+# WIPE DATA — Runs only if vault_wipe_data == true
+# ─────────────────────────────────────────────────────────────
+
+- name: Determine if wipe is required
+  ansible.builtin.set_fact:
+    trigger_wipe: "{{ vault_wipe_data | default(false) | bool }}"
+
+- name: Wipe Vault Data Directory
+  when: trigger_wipe
+  block:
+    - name: Warn user about data wipe
+      ansible.builtin.debug:
+        msg: "DANGER: vault_wipe_data is set to TRUE. Stopping Vault and wiping {{ vault_data_path }}!"
+
+    - name: Stop Vault service gracefully (ignore errors if not installed)
+      ansible.builtin.systemd:
+        name: vault
+        state: stopped
+      ignore_errors: true
+      register: _vault_stop_wipe
+
+    - name: Remove Vault data directory contents
+      ansible.builtin.file:
+        path: "{{ vault_data_path }}"
+        state: absent
+
+    - name: Recreate empty Vault data directory
+      ansible.builtin.file:
+        path: "{{ vault_data_path }}"
+        state: directory
+        owner: "{{ vault_user }}"
+        group: "{{ vault_group }}"
+        mode: '0750'
+
+    - name: Remove vault_cluster_keys.txt from localhost if wiping vault-01
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/vault_cluster_keys.txt"
+        state: absent
+      delegate_to: localhost
+      become: false
+      when: inventory_hostname == groups.get('vault_cluster', [])[0] | default('')

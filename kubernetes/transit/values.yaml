@@ -1,0 +1,8 @@
+server:
+  standalone:
+    enabled: true
+  dataStorage:
+    enabled: true
+    size: 5Gi
+  ha:
+    enabled: false

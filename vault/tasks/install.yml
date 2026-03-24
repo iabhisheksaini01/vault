@@ -1,0 +1,43 @@
+---
+- name: Install Prerequisites
+  ansible.builtin.package:
+    name: unzip
+    state: present
+
+- name: Create Vault System Group
+  ansible.builtin.group:
+    name: "{{ vault_group }}"
+    state: present
+
+- name: Create Vault System User
+  ansible.builtin.user:
+    name: "{{ vault_user }}"
+    group: "{{ vault_group }}"
+    system: true
+    shell: /bin/false
+
+- name: Create Required Directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ vault_user }}"
+    group: "{{ vault_group }}"
+    mode: '0750'
+  loop:
+    - "{{ vault_config_path }}"
+    - "{{ vault_data_path }}"
+
+- name: Download Vault Binary
+  ansible.builtin.get_url:
+    url: "https://releases.hashicorp.com/vault/{{ vault_version }}/vault_{{ vault_version }}_linux_amd64.zip"
+    dest: "/tmp/vault.zip"
+    mode: '0644'
+
+- name: Unarchive Vault
+  ansible.builtin.unarchive:
+    src: "/tmp/vault.zip"
+    dest: "{{ vault_bin_path }}"
+    remote_src: true
+    owner: "{{ vault_user }}"
+    group: "{{ vault_group }}"
+    mode: '0755'
