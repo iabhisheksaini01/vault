@@ -1,25 +1,12 @@
 ---
-# ─────────────────────────────────────────────────────────────
-# CLUSTER INIT — vault-01 pe ek baar chalta hai
-#
-# vault_seal_type == 'transit':
-#   → vault operator init -recovery-shares -recovery-threshold
-#   → Auto-unseal via Transit, recovery keys saved locally
-#
-# vault_seal_type == 'shamir':
-#   → vault operator init -key-shares -key-threshold
-#   → Manual unseal keys saved locally (all shares)
-#   → vault operator unseal <key> se manually unseal karo
-# ─────────────────────────────────────────────────────────────
-
-- name: Wait for Vault port to be ready on first cluster node
+- name: Wait for Vault API on primary node
   ansible.builtin.wait_for:
-    host: "127.0.0.1"
+    host: 127.0.0.1
     port: "{{ vault_port }}"
     delay: 5
     timeout: 90
 
-- name: Check init status on vault-01
+- name: Check cluster initialization status
   ansible.builtin.uri:
     url: "http://127.0.0.1:{{ vault_port }}/v1/sys/init"
     method: GET
@@ -27,146 +14,74 @@
     status_code: 200
   register: cluster_init_status
 
-- name: Already initialized — skip init
-  ansible.builtin.debug:
-    msg: "Vault cluster already initialized. Skipping init."
-  when: cluster_init_status.json.initialized | bool
-
-# ── TRANSIT MODE INIT ─────────────────────────────────────────
-- name: "[TRANSIT] Initialize Vault cluster (vault-01 only)"
-  ansible.builtin.command: >
+- name: Initialize Vault cluster when needed
+  ansible.builtin.command: >-
     vault operator init
-    -recovery-shares={{ vault_shamir_key_shares | default(5) }}
-    -recovery-threshold={{ vault_shamir_key_threshold | default(3) }}
+    {{ '-recovery-shares=' ~ (vault_shamir_key_shares | default(5))
+       ~ ' -recovery-threshold=' ~ (vault_shamir_key_threshold | default(3))
+       if (vault_seal_type | default('transit')) == 'transit'
+       else '-key-shares=' ~ (vault_shamir_key_shares | default(5))
+       ~ ' -key-threshold=' ~ (vault_shamir_key_threshold | default(3)) }}
     -format=json
   environment:
     VAULT_ADDR: "http://127.0.0.1:{{ vault_port }}"
-  register: transit_init_raw
-  when:
-    - not (cluster_init_status.json.initialized | bool)
-    - vault_seal_type | default('transit') == 'transit'
+  register: cluster_init_raw
+  when: not (cluster_init_status.json.initialized | bool)
   no_log: true
 
-- name: "[TRANSIT] Parse and save cluster credentials"
-  when: transit_init_raw.changed | default(false)
-  block:
-    - name: Parse transit init output
-      ansible.builtin.set_fact:
-        cluster_init_data: "{{ transit_init_raw.stdout | from_json }}"
-      no_log: true
+- name: Parse init output
+  ansible.builtin.set_fact:
+    cluster_init_data: "{{ cluster_init_raw.stdout | from_json }}"
+  when: cluster_init_raw.changed | default(false)
+  no_log: true
 
-    - name: Save root token + recovery keys to controller
-      ansible.builtin.copy:
-        content: |
-          # ─────────────────────────────────────────────────────
-          # Vault Cluster Credentials — KEEP THIS SECURE
-          # Seal Type: Transit (Auto-Unseal)
-          # Recovery keys are for EMERGENCY ROOT TOKEN generation
-          # To unseal: restart vault service (auto-unseals via Transit)
-          # ─────────────────────────────────────────────────────
-          Root Token: {{ cluster_init_data.root_token }}
-          {% for key in cluster_init_data.recovery_keys_b64 %}
-          Recovery Key {{ loop.index }}: {{ key }}
-          {% endfor %}
-        dest: "{{ playbook_dir }}/vault_cluster_keys.txt"
-        mode: '0600'
-      delegate_to: localhost
-      become: false
-      no_log: true
+- name: Save cluster keys and token to controller
+  ansible.builtin.copy:
+    content: |
+      Root Token: {{ cluster_init_data.root_token }}
+      {% for key in ((vault_seal_type | default('transit')) == 'transit') | ternary(cluster_init_data.recovery_keys_b64, cluster_init_data.keys_base64) %}
+      {{ ((vault_seal_type | default('transit')) == 'transit') | ternary('Recovery', 'Unseal') }} Key {{ loop.index }}: {{ key }}
+      {% endfor %}
+    dest: "{{ playbook_dir }}/vault_cluster_keys.txt"
+    mode: '0600'
+  delegate_to: localhost
+  become: false
+  when: cluster_init_raw.changed | default(false)
+  no_log: true
 
-# ── SHAMIR MODE INIT ──────────────────────────────────────────
-- name: "[SHAMIR] Initialize Vault cluster (vault-01 only)"
-  ansible.builtin.command: >
-    vault operator init
-    -key-shares={{ vault_shamir_key_shares | default(5) }}
-    -key-threshold={{ vault_shamir_key_threshold | default(3) }}
-    -format=json
-  environment:
-    VAULT_ADDR: "http://127.0.0.1:{{ vault_port }}"
-  register: shamir_init_raw
+- name: Save individual Shamir unseal key files
+  ansible.builtin.copy:
+    content: "{{ cluster_init_data.keys_base64[item | int] }}"
+    dest: "{{ playbook_dir }}/unseal_key_{{ (item | int) + 1 }}.txt"
+    mode: '0600'
+  delegate_to: localhost
+  become: false
+  loop: "{{ range(cluster_init_data.keys_base64 | length) | list }}"
   when:
-    - not (cluster_init_status.json.initialized | bool)
+    - cluster_init_raw.changed | default(false)
     - vault_seal_type | default('transit') == 'shamir'
   no_log: true
 
-- name: "[SHAMIR] Parse and save unseal keys + root token"
-  when: shamir_init_raw.changed | default(false)
-  block:
-    - name: Parse Shamir init output
-      ansible.builtin.set_fact:
-        shamir_init_data: "{{ shamir_init_raw.stdout | from_json }}"
-      no_log: true
-
-    - name: Save unseal keys + root token to controller
-      ansible.builtin.copy:
-        content: |
-          # ─────────────────────────────────────────────────────
-          # Vault Cluster Credentials — KEEP THIS SECURE
-          # Seal Type: Shamir (Manual Unseal)
-          # Need {{ vault_shamir_key_threshold | default(3) }} of {{ vault_shamir_key_shares | default(5) }} keys to unseal
-          # Command: vault operator unseal <key>
-          # ─────────────────────────────────────────────────────
-          Root Token: {{ shamir_init_data.root_token }}
-          {% for key in shamir_init_data.keys_base64 %}
-          Unseal Key {{ loop.index }}: {{ key }}
-          {% endfor %}
-        dest: "{{ playbook_dir }}/vault_cluster_keys.txt"
-        mode: '0600'
-      delegate_to: localhost
-      become: false
-      no_log: true
-
-    - name: Save individual unseal keys as separate files (optional, for distribution)
-      ansible.builtin.copy:
-        content: "{{ shamir_init_data.keys_base64[item | int] }}"
-        dest: "{{ playbook_dir }}/unseal_key_{{ (item | int) + 1 }}.txt"
-        mode: '0600'
-      delegate_to: localhost
-      become: false
-      loop: "{{ range(shamir_init_data.keys_base64 | length) | list }}"
-      no_log: true
-
-# ── SHAMIR UNSEAL (runs only if needed after init) ────────────
-- name: "[SHAMIR] Check if sealed after init"
-  ansible.builtin.uri:
-    url: "http://127.0.0.1:{{ vault_port }}/v1/sys/seal-status"
-    method: GET
-    return_content: true
-    status_code: 200
-  register: shamir_seal_check
-  when: shamir_init_raw.changed | default(false)
-
-- name: "[SHAMIR] Unseal vault-01 after init (using threshold keys)"
-  ansible.builtin.command: >
-    vault operator unseal {{ shamir_init_data.keys_base64[item | int] }}
+- name: Auto unseal primary node in Shamir mode (fresh init)
+  ansible.builtin.command: "vault operator unseal {{ cluster_init_data.keys_base64[item | int] }}"
   environment:
     VAULT_ADDR: "http://127.0.0.1:{{ vault_port }}"
   loop: "{{ range(vault_shamir_key_threshold | default(3)) | list }}"
   when:
-    - shamir_init_raw.changed | default(false)
-    - shamir_seal_check.json.sealed | default(false) | bool
+    - cluster_init_raw.changed | default(false)
+    - vault_seal_type | default('transit') == 'shamir'
   no_log: true
 
-# ── FINAL STATUS ──────────────────────────────────────────────
-- name: Verify final seal status
+- name: Check final seal status
   ansible.builtin.uri:
     url: "http://127.0.0.1:{{ vault_port }}/v1/sys/seal-status"
     method: GET
     return_content: true
     status_code: 200
   register: final_seal_status
-  when: cluster_init_status.json.initialized | bool or transit_init_raw.changed | default(false) or shamir_init_raw.changed | default(false)
 
-- name: Display cluster initialization result
+- name: Show cluster init summary
   ansible.builtin.debug:
     msg: >-
-      [{{ vault_seal_type | default('transit') | upper }} MODE]
-      {{ inventory_hostname }}: Initialized={{ final_seal_status.json.initialized }},
-      Sealed={{ final_seal_status.json.sealed }}
-      {% if vault_seal_type | default('transit') == 'shamir' %}
-      → Unseal keys saved to: vault_cluster_keys.txt + unseal_key_1..{{ vault_shamir_key_shares | default(5) }}.txt
-      → Use 'vault operator unseal <key>' on each node ({{ vault_shamir_key_threshold | default(3) }} keys needed)
-      {% else %}
-      → Nodes will auto-unseal via Transit. Recovery keys in vault_cluster_keys.txt
-      {% endif %}
-  when: final_seal_status is defined and not (final_seal_status.skipped | default(false))
+      [{{ vault_seal_type | default('transit') | upper }}] {{ inventory_hostname }}
+      Initialized={{ final_seal_status.json.initialized }} Sealed={{ final_seal_status.json.sealed }}

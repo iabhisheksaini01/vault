@@ -1,143 +1,80 @@
 ---
-# ─────────────────────────────────────────────────────────────
-# TRANSIT VAULT SETUP - Fully automated, idempotent
-# Runs ONLY on the transit server.
-# Steps:
-#   1. Wait for vault port
-#   2. Check init status
-#   3. Init if needed → save keys to controller
-#   4. Load keys from file if already init'd
-#   5. Unseal if sealed
-#   6. Enable transit engine, create key, policy, token
-# ─────────────────────────────────────────────────────────────
-
-- name: Wait for Transit Vault port to be ready
+- name: Wait for Transit Vault API
   ansible.builtin.wait_for:
-    host: "127.0.0.1"
+    host: 127.0.0.1
     port: "{{ vault_port }}"
     delay: 3
     timeout: 60
 
-# ── Check current state ────────────────────────────────────────
-- name: Check if Transit Vault is initialized
+- name: Check Transit Vault initialization status
   ansible.builtin.uri:
     url: "http://127.0.0.1:{{ vault_port }}/v1/sys/init"
     method: GET
     return_content: true
     status_code: 200
-  register: vault_init_status
+  register: transit_init_status
 
-- name: Check if key file already exists on controller
-  ansible.builtin.stat:
-    path: "{{ playbook_dir }}/transit_vault_keys.txt"
-  register: key_file_stat
-  delegate_to: localhost
-  become: false
-
-# ── Initialize (only if NOT already initialized) ──────────────
-- name: Initialize Transit Vault
-  ansible.builtin.command: >
-    vault operator init
-    -key-shares=3
-    -key-threshold=2
-    -format=json
+- name: Initialize Transit Vault when needed
+  ansible.builtin.command: >-
+    vault operator init -key-shares=3 -key-threshold=2 -format=json
   environment:
     VAULT_ADDR: "http://127.0.0.1:{{ vault_port }}"
-  register: vault_init_raw
-  when: not (vault_init_status.json.initialized | bool)
+  register: transit_init_raw
+  when: not (transit_init_status.json.initialized | bool)
   no_log: true
 
-- name: Parse init output
-  ansible.builtin.set_fact:
-    init_data: "{{ vault_init_raw.stdout | from_json }}"
-  when: vault_init_raw.changed | default(false)
-  no_log: true
-
-- name: Save Transit Keys + Root Token to controller
+- name: Save fresh Transit credentials file on controller
   ansible.builtin.copy:
     content: |
-      # Transit Vault Credentials - KEEP THIS SECURE
-      Root Token: {{ init_data.root_token }}
-      Unseal Key 1: {{ init_data.unseal_keys_b64[0] }}
-      Unseal Key 2: {{ init_data.unseal_keys_b64[1] }}
-      Unseal Key 3: {{ init_data.unseal_keys_b64[2] }}
+      Root Token: {{ (transit_init_raw.stdout | from_json).root_token }}
+      Unseal Key 1: {{ (transit_init_raw.stdout | from_json).unseal_keys_b64[0] }}
+      Unseal Key 2: {{ (transit_init_raw.stdout | from_json).unseal_keys_b64[1] }}
+      Unseal Key 3: {{ (transit_init_raw.stdout | from_json).unseal_keys_b64[2] }}
     dest: "{{ playbook_dir }}/transit_vault_keys.txt"
     mode: '0600'
   delegate_to: localhost
   become: false
-  when: vault_init_raw.changed | default(false)
+  when: transit_init_raw.changed | default(false)
   no_log: true
 
-# ── Load keys from file if already initialized ─────────────────
-- name: Read Transit keys from file
+- name: Read existing Transit credentials from controller
   ansible.builtin.slurp:
     src: "{{ playbook_dir }}/transit_vault_keys.txt"
-  register: key_file_content
+  register: transit_key_file_content
   delegate_to: localhost
   become: false
   when:
-    - vault_init_status.json.initialized | bool
-    - key_file_stat.stat.exists
+    - transit_init_status.json.initialized | bool
+    - not (transit_init_raw.changed | default(false))
 
-- name: Parse credentials from key file
+- name: Set Transit auth facts
   ansible.builtin.set_fact:
     vault_transit_root_token: >-
-      {{ key_file_content['content'] | b64decode
-         | regex_search('Root Token: (.*)', '\1') | first | trim }}
-    transit_unseal_key1: >-
-      {{ key_file_content['content'] | b64decode
-         | regex_search('Unseal Key 1: (.*)', '\1') | first | trim }}
-    transit_unseal_key2: >-
-      {{ key_file_content['content'] | b64decode
-         | regex_search('Unseal Key 2: (.*)', '\1') | first | trim }}
-  when:
-    - vault_init_status.json.initialized | bool
-    - key_file_stat.stat.exists
+      {{ (transit_init_raw.changed | default(false))
+         | ternary((transit_init_raw.stdout | from_json).root_token,
+                   (transit_key_file_content.content | b64decode | regex_search('Root Token: (.*)', '\\1') | first | trim)) }}
+    transit_unseal_keys: >-
+      {{ (transit_init_raw.changed | default(false))
+         | ternary((transit_init_raw.stdout | from_json).unseal_keys_b64[0:2],
+                   (transit_key_file_content.content | b64decode | regex_findall('Unseal Key \\d+: (.*)'))[0:2]) }}
   no_log: true
 
-- name: Set root token from fresh init
-  ansible.builtin.set_fact:
-    vault_transit_root_token: "{{ init_data.root_token }}"
-    transit_unseal_key1: "{{ init_data.unseal_keys_b64[0] }}"
-    transit_unseal_key2: "{{ init_data.unseal_keys_b64[1] }}"
-  when: vault_init_raw.changed | default(false)
-  no_log: true
-
-- name: Fail if no credentials available
-  ansible.builtin.fail:
-    msg: >
-      Transit Vault is already initialized but no key file found at
-      {{ playbook_dir }}/transit_vault_keys.txt.
-      Please place the credentials file there and re-run.
-  when:
-    - vault_init_status.json.initialized | bool
-    - not key_file_stat.stat.exists
-    - not (vault_init_raw.changed | default(false))
-
-# ── Unseal if sealed ─────────────────────────────────────────────
-- name: Check seal status
+- name: Check Transit Vault seal status
   ansible.builtin.uri:
     url: "http://127.0.0.1:{{ vault_port }}/v1/sys/seal-status"
     method: GET
     return_content: true
     status_code: 200
-  register: seal_status
+  register: transit_seal_status
 
-- name: Unseal Transit Vault (key 1)
-  ansible.builtin.command: "vault operator unseal {{ transit_unseal_key1 }}"
+- name: Unseal Transit Vault
+  ansible.builtin.command: "vault operator unseal {{ item }}"
   environment:
     VAULT_ADDR: "http://127.0.0.1:{{ vault_port }}"
-  when: seal_status.json.sealed | bool
+  loop: "{{ transit_unseal_keys }}"
+  when: transit_seal_status.json.sealed | bool
   no_log: true
 
-- name: Unseal Transit Vault (key 2)
-  ansible.builtin.command: "vault operator unseal {{ transit_unseal_key2 }}"
-  environment:
-    VAULT_ADDR: "http://127.0.0.1:{{ vault_port }}"
-  when: seal_status.json.sealed | bool
-  no_log: true
-
-# ── Setup Transit Engine ─────────────────────────────────────────
 - name: List enabled secrets engines
   ansible.builtin.command: vault secrets list -format=json
   environment:
@@ -147,7 +84,7 @@
   changed_when: false
   no_log: true
 
-- name: Enable Transit Secret Engine
+- name: Enable Transit secret engine
   ansible.builtin.command: vault secrets enable transit
   environment:
     VAULT_ADDR: "http://127.0.0.1:{{ vault_port }}"
@@ -155,20 +92,19 @@
   when: "'transit/' not in (secrets_list.stdout | from_json)"
   no_log: true
 
-- name: Create Auto-Unseal cryptographic key
+- name: Create auto-unseal key
   ansible.builtin.command: "vault write -f transit/keys/{{ vault_transit_key_name }}"
   environment:
     VAULT_ADDR: "http://127.0.0.1:{{ vault_port }}"
     VAULT_TOKEN: "{{ vault_transit_root_token }}"
-  register: create_key_result
+  register: transit_key_create_result
   failed_when:
-    - create_key_result.rc != 0
-    - "'already exists' not in (create_key_result.stderr | default(''))"
-  changed_when: create_key_result.rc == 0
+    - transit_key_create_result.rc != 0
+    - "'already exists' not in (transit_key_create_result.stderr | default(''))"
+  changed_when: transit_key_create_result.rc == 0
   no_log: true
 
-# ── Create autounseal policy & token ─────────────────────────────
-- name: Write autounseal policy
+- name: Write autounseal policy file
   ansible.builtin.copy:
     content: |
       path "transit/encrypt/{{ vault_transit_key_name }}" {
@@ -177,10 +113,10 @@
       path "transit/decrypt/{{ vault_transit_key_name }}" {
         capabilities = ["update"]
       }
-    dest: "/tmp/autounseal_policy.hcl"
+    dest: /tmp/autounseal_policy.hcl
     mode: '0600'
 
-- name: Apply autounseal policy to Vault
+- name: Apply autounseal policy
   ansible.builtin.command: vault policy write autounseal /tmp/autounseal_policy.hcl
   environment:
     VAULT_ADDR: "http://127.0.0.1:{{ vault_port }}"
@@ -188,21 +124,10 @@
   changed_when: true
   no_log: true
 
-- name: Check if autounseal token already exists in controller file
-  ansible.builtin.stat:
-    path: "{{ playbook_dir }}/transit_autounseal_token.txt"
-  register: autounseal_token_file_stat
-  delegate_to: localhost
-  become: false
-
-- name: Generate autounseal token for cluster nodes
-  ansible.builtin.command: >
-    vault token create
-    -orphan
-    -policy=autounseal
-    -period=8760h
-    -display-name=vault-cluster-autounseal
-    -format=json
+- name: Generate and save autounseal token
+  ansible.builtin.command: >-
+    vault token create -orphan -policy=autounseal -period=8760h
+    -display-name=vault-cluster-autounseal -format=json
   environment:
     VAULT_ADDR: "http://127.0.0.1:{{ vault_port }}"
     VAULT_TOKEN: "{{ vault_transit_root_token }}"
@@ -210,20 +135,20 @@
   changed_when: true
   no_log: true
 
-- name: Parse autounseal token
-  ansible.builtin.set_fact:
-    dynamic_transit_token: "{{ (autounseal_token_raw.stdout | from_json).auth.client_token }}"
-  no_log: true
-
-- name: Save autounseal token to controller for reference
+- name: Set and persist dynamic transit token
   ansible.builtin.copy:
-    content: "{{ dynamic_transit_token }}"
+    content: "{{ (autounseal_token_raw.stdout | from_json).auth.client_token }}"
     dest: "{{ playbook_dir }}/transit_autounseal_token.txt"
     mode: '0600'
   delegate_to: localhost
   become: false
   no_log: true
 
-- name: Display Transit setup completion status
+- name: Expose dynamic transit token to next play
+  ansible.builtin.set_fact:
+    dynamic_transit_token: "{{ (autounseal_token_raw.stdout | from_json).auth.client_token }}"
+  no_log: true
+
+- name: Show Transit setup summary
   ansible.builtin.debug:
-    msg: "Transit Vault is ready. Auto-unseal token generated for cluster nodes."
+    msg: Transit Vault is ready and auto-unseal token is generated.
